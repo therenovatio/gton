@@ -688,12 +688,15 @@ func visitLibraries(stateRoot *cell.Cell, hashes [][]byte, mode uint32) error {
 			return err
 		}
 
-		publishers, err := value.LoadDict(256)
-		if err != nil {
-			return err
-		}
 		if mode&1 == 0 {
 			continue
+		}
+		// shared_lib_descr$00 lib:^Cell publishers:(Hashmap 256 True): the
+		// publishers are a non-empty Hashmap stored inline in the rest of the
+		// descriptor, not a HashmapE.
+		publishers, err := value.ToDict(256)
+		if err != nil {
+			return err
 		}
 		publishers = publishers.Copy()
 		for i := 0; i < 16; i++ {

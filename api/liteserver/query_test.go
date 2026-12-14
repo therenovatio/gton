@@ -4615,6 +4615,104 @@ func TestHandleGetLibrariesWithProofModeTwoOmitsLibraryData(t *testing.T) {
 	}
 }
 
+func TestHandleGetLibrariesWithProofInlinePublishers(t *testing.T) {
+	base := ton.BlockIDExt{Workchain: masterchainID, Shard: masterchainShard, SeqNo: 8}
+	libs := []*cell.Cell{
+		cell.BeginCell().MustStoreUInt(0x0101, 16).EndCell(),
+		cell.BeginCell().MustStoreUInt(0x0202, 16).EndCell(),
+		cell.BeginCell().MustStoreUInt(0x0303, 16).EndCell(),
+	}
+	descrs := map[string]*cell.Cell{}
+	for i, lib := range libs {
+		descrs[string(lib.Hash())] = testLibDescr(t, lib, i+1)
+	}
+	stateRoot := testMasterStateWithLibraryDescrs(t, base, libs, descrs)
+	block, blockRoot := testBlockForState(t, masterchainID, masterchainShard, 8, stateRoot)
+	store := &fakeStore{
+		blocks: map[storage.BlockRootHash][]byte{
+			storage.BlockKey(block): testBlockBOC(blockRoot),
+		},
+		blockStates: map[storage.BlockRootHash]*storage.BlockState{
+			storage.BlockKey(block): {Block: block, StateRootHash: stateRoot.Hash(0), Cell: stateRoot},
+		},
+	}
+	srv := testServer(store)
+
+	countCells := func(c *cell.Cell) (ordinary, pruned int) {
+		var walk func(*cell.Cell)
+		walk = func(c *cell.Cell) {
+			if c.GetType() == cell.PrunedCellType {
+				pruned++
+				return
+			}
+			ordinary++
+			for i := 0; i < int(c.RefsNum()); i++ {
+				ref, err := c.PeekRef(i)
+				if err != nil {
+					t.Fatalf("peek ref: %v", err)
+				}
+				walk(ref)
+			}
+		}
+		walk(c)
+		return
+	}
+
+	query := func(mode uint32, hashes [][]byte) ton.LibraryResultWithProof {
+		resp := srv.handleQuery(context.Background(), ton.GetLibrariesWithProof{
+			ID:          &block,
+			Mode:        mode,
+			LibraryList: hashes,
+		})
+		result, ok := resp.(ton.LibraryResultWithProof)
+		if !ok {
+			t.Fatalf("mode %d: response type = %T, want ton.LibraryResultWithProof: %+v", mode, resp, resp)
+		}
+		return result
+	}
+
+	for i, lib := range libs {
+		for mode := uint32(0); mode <= 3; mode++ {
+			result := query(mode, [][]byte{lib.Hash()})
+			if result.Mode != mode || len(result.Result) != 1 {
+				t.Fatalf("lib %d mode %d: mode/result = %d/%d, want %d/1", i, mode, result.Mode, len(result.Result), mode)
+			}
+			if wantData := mode&2 == 0; wantData != (len(result.Result[0].Data) != 0) {
+				t.Fatalf("lib %d mode %d: data len = %d", i, mode, len(result.Result[0].Data))
+			}
+			if len(result.DataProof) == 0 {
+				t.Fatalf("lib %d mode %d: empty data proof", i, mode)
+			}
+		}
+	}
+
+	// Three publishers form a fork: mode 1 must keep the publisher cells in the
+	// proof, mode 0 must prune them.
+	hashes := [][]byte{libs[2].Hash()}
+	proof0, err := cell.FromBOC(query(0, hashes).DataProof)
+	if err != nil {
+		t.Fatalf("parse mode 0 proof: %v", err)
+	}
+	proof1, err := cell.FromBOC(query(1, hashes).DataProof)
+	if err != nil {
+		t.Fatalf("parse mode 1 proof: %v", err)
+	}
+	ord0, pruned0 := countCells(proof0)
+	ord1, pruned1 := countCells(proof1)
+	if ord1 <= ord0 {
+		t.Fatalf("mode 1 proof has %d ordinary cells, mode 0 has %d: publishers were not kept", ord1, ord0)
+	}
+	if pruned1 >= pruned0 {
+		t.Fatalf("mode 1 proof has %d pruned cells, mode 0 has %d: publishers fork was not opened", pruned1, pruned0)
+	}
+
+	// An absent hash gives no entry and no error.
+	absent := query(1, [][]byte{bytes.Repeat([]byte{0xEE}, 32)})
+	if len(absent.Result) != 0 {
+		t.Fatalf("absent library returned %d entries", len(absent.Result))
+	}
+}
+
 func TestListBlockTransactionsAndGetOneTransaction(t *testing.T) {
 	account := bytes.Repeat([]byte{0x55}, 32)
 	tx1 := cell.BeginCell().MustStoreUInt(0x1111, 16).EndCell()
@@ -6716,13 +6814,46 @@ func testMasterStateWithConfig(t *testing.T, block ton.BlockIDExt, params map[in
 	return root
 }
 
+// testLibDescr builds a valid shared_lib_descr$00 lib:^Cell
+// publishers:(Hashmap 256 True): the non-empty publishers Hashmap is stored
+// inline after the library reference.
+func testLibDescr(t *testing.T, lib *cell.Cell, publishers int) *cell.Cell {
+	t.Helper()
+
+	if publishers < 1 {
+		t.Fatalf("a library descriptor needs at least one publisher")
+	}
+	pubs := cell.NewDict(256)
+	for i := 0; i < publishers; i++ {
+		key := bytes.Repeat([]byte{byte(0x10 + i)}, 32)
+		if err := pubs.Set(cell.BeginCell().MustStoreSlice(key, 256).EndCell(), cell.BeginCell().EndCell()); err != nil {
+			t.Fatalf("set publisher: %v", err)
+		}
+	}
+	root := pubs.AsCell()
+	return cell.BeginCell().
+		MustStoreUInt(0, 2).
+		MustStoreRef(lib).
+		MustStoreBuilder(root.ToBuilder()).
+		EndCell()
+}
+
 func testMasterStateWithLibraries(t *testing.T, block ton.BlockIDExt, libs []*cell.Cell) *cell.Cell {
+	t.Helper()
+
+	descrs := make(map[string]*cell.Cell, len(libs))
+	for _, lib := range libs {
+		descrs[string(lib.Hash())] = testLibDescr(t, lib, 1)
+	}
+	return testMasterStateWithLibraryDescrs(t, block, libs, descrs)
+}
+
+func testMasterStateWithLibraryDescrs(t *testing.T, block ton.BlockIDExt, libs []*cell.Cell, descrs map[string]*cell.Cell) *cell.Cell {
 	t.Helper()
 
 	libDict := cell.NewDict(256)
 	for _, lib := range libs {
-		descr := cell.BeginCell().MustStoreUInt(0, 2).MustStoreRef(lib).MustStoreDict(cell.NewDict(256)).EndCell()
-		if err := libDict.Set(blockproof.AccountKey(lib.Hash()), descr); err != nil {
+		if err := libDict.Set(blockproof.AccountKey(lib.Hash()), descrs[string(lib.Hash())]); err != nil {
 			t.Fatalf("set library: %v", err)
 		}
 	}
